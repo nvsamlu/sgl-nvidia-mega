@@ -41,6 +41,18 @@ def module(heads: int, fold: bool, mx: bool, dual: bool) -> Any:
     return _modules[key]
 
 
+# 16-CTA clusters resident at once at one CTA per SM (cudaOccupancyMaxActiveClusters on GB300, k30).
+RESIDENT_CLUSTERS = 7
+_SPREAD_SMEM = 116 * 1024  # > half an SM's shared memory: one CTA per SM
+
+
+def _smem(mod, clusters: int) -> int:
+    """Up to RESIDENT_CLUSTERS clusters run one CTA per SM (two co-located CTAs cost 1.4-2 us at R7, k32);
+    beyond that the minimum, so that two waves pack."""
+    base = int(mod.smem_bytes())
+    return max(base, _SPREAD_SMEM) if clusters <= RESIDENT_CLUSTERS else base
+
+
 def scale_rows(rows: int, cols: int = 8 * V_HEAD) -> int:
     """Bytes of the 128x4 swizzled scale buffer for ``rows`` x ``cols`` (allocate zeroed)."""
     return ((rows + 127) // 128) * 512 * ((cols // 32 + 3) // 4)
@@ -101,6 +113,6 @@ def decode(
         sf_out,
         sm_scale * math.log2(math.e),
         1.0,
-        int(mod.smem_bytes()),
+        _smem(mod, rows * (heads // cluster_heads)),
     )
     return out if out.numel() else None

@@ -73,7 +73,7 @@ def main():
                 return lambda: BA.decode(qn, kv, idx, seq, 1 / 16, q_rope=qr, kv_b=kvb if dual else None,
                                          idx_b=win if dual else None)
             o = st(False)()
-            if rows <= 12:
+            if rows <= 64:
                 kg = torch.cat([kv[idx.long()].float(), kvb[win.long()].float()], 1)
                 sc = torch.einsum("rhd,rkd->rhk", qb.float(), kg) / 16
                 ref = torch.einsum("rhk,rkd->rhd", torch.softmax(sc, -1), kg[..., :512])
