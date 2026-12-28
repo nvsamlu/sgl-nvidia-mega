@@ -60,6 +60,7 @@ def decode(
     out: Optional[torch.Tensor] = None,
     bf16_out: bool = True,
     q_rope: Optional[torch.Tensor] = None,
+    cluster_heads: int = 8,
 ):
     """q [rows, H, 576] bf16 (or the absorbed nope [rows, H, >=512] with ``q_rope`` [rows, H, 64]); kv [slots, 576] e4m3; indices [rows, >=2048] int32; seq_lens [>=rows]
     int32; kv_b/idx_b: the window bank (dual); vb_proj [8, 256, 512] bf16 (fold); mx_out
@@ -72,7 +73,11 @@ def decode(
     fold = vb_proj is not None
     mx = mx_out is not None
     dual = kv_b is not None
-    mod = module(heads, fold, mx, dual)
+    if heads % 8:
+        raise ValueError(f"glm54 back attention: heads {heads} not a multiple of 8")
+    # Clusters hold 8 heads (the measured best at R <= 7 for 16 heads too); the 16-head cluster
+    # instance stays available through ``cluster_heads=16`` for the plain (non-fold) path.
+    mod = module(cluster_heads, fold, mx, dual)
     if out is None:
         if fold and mx and not bf16_out:
             out = q.new_empty((0, 0), dtype=torch.bfloat16)

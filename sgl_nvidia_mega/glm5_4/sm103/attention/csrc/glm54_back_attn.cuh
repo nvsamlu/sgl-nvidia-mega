@@ -92,8 +92,8 @@ struct FoldLayout {
 };
 
 struct Params {
-  const __nv_bfloat16* q;       // absorbed nope [rows, kHeads, >= 512] bf16 (strided)
-  const __nv_bfloat16* q_rope;  // rope [rows, kHeads, >= 64] bf16 (strided; may alias q + 512)
+  const __nv_bfloat16* q;       // absorbed nope [rows, HT, >= 512] bf16 (strided)
+  const __nv_bfloat16* q_rope;  // rope [rows, HT, >= 64] bf16 (strided; may alias q + 512)
   int64_t q_row_stride;         // elements
   int64_t q_head_stride;
   int64_t rope_row_stride;
@@ -101,12 +101,12 @@ struct Params {
   const uint8_t* kv;        // prefix bank [num_slots, 576] e4m3
   const int32_t* indices;   // [rows, indices_stride]; < 0 or >= num_slots masks
   const int32_t* seq_lens;  // [>= rows]
-  __nv_bfloat16* out;       // [rows, kHeads, 512]; with the fold [rows, out_stride] (may be null with kMxOut)
+  __nv_bfloat16* out;       // [rows, HT, 512]; with the fold [rows, out_stride] (may be null with kMxOut)
   int64_t indices_stride;
   int64_t num_slots;
   float scale_log2;
   float out_scale;
-  const __nv_bfloat16* vb_proj;  // [kHeads, 256, 512]
+  const __nv_bfloat16* vb_proj;  // [HT, 256, 512]
   int64_t out_stride;
   // kDual: the current bank [num_slots_b, 576] e4m3 and its window slots [rows, idx_b_stride] (128 used).
   const uint8_t* kv_b;
@@ -118,6 +118,8 @@ struct Params {
   uint8_t* sf_out;
   int64_t q_out_stride;
   int64_t sf_col_blocks;
+  // Query heads = head_groups x kHeads; cluster y = row * head_groups + group (heads [group * kHeads, +kHeads)).
+  int head_groups;
 };
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -241,7 +243,9 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
   const int group = lane >> 2;
   const int tig = lane & 3;
   const int split = blockIdx.x;
-  const int row = blockIdx.y;
+  const int row = static_cast<int>(blockIdx.y) / params.head_groups;
+  const int h0 = (static_cast<int>(blockIdx.y) - row * params.head_groups) * kHeads;
+  const int total_heads = params.head_groups * kHeads;
 
   uint8_t* k_tile = smem + L::kKTile;
   __half* q_tile = reinterpret_cast<__half*>(smem + L::kQTile);
@@ -300,7 +304,7 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
       const int head = tid / kVPerCta;
       const int v = tid - head * kVPerCta;
       const __nv_bfloat16* src =
-          params.vb_proj + (static_cast<int64_t>(head) * kVHeadDim + split * kVPerCta + v) * kHeadDimV;
+          params.vb_proj + (static_cast<int64_t>(h0 + head) * kVHeadDim + split * kVPerCta + v) * kHeadDimV;
       bulk_copy_g2s(smem_addr(smem + F::kVb + head * kVbSliceBytes + v * kVbRowBytes), src, kVbRowCopyBytes, vb_bar);
     }
   }
@@ -315,8 +319,8 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
       const int head = chunk / (kHeadDimQk / 8);
       const int col = (chunk - head * (kHeadDimQk / 8)) * 8;
       const __nv_bfloat16* src = col < kHeadDimV
-          ? params.q + row * params.q_row_stride + head * params.q_head_stride + col
-          : params.q_rope + row * params.rope_row_stride + head * params.rope_head_stride + (col - kHeadDimV);
+          ? params.q + row * params.q_row_stride + (h0 + head) * params.q_head_stride + col
+          : params.q_rope + row * params.rope_row_stride + (h0 + head) * params.rope_head_stride + (col - kHeadDimV);
       q_raw[i] = ld_global_v4(src);
     }
   }
@@ -634,7 +638,7 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
     if (warp == 0 && lane < kVPerCta) {
       fence_proxy_async_smem();
       const __nv_bfloat16* src =
-          params.vb_proj + (static_cast<int64_t>(kHeads - 1) * kVHeadDim + split * kVPerCta + lane) * kHeadDimV;
+          params.vb_proj + (static_cast<int64_t>(h0 + kHeads - 1) * kVHeadDim + split * kVPerCta + lane) * kHeadDimV;
       bulk_copy_g2s(smem_addr(smem + F::kVbLate + lane * kVbRowBytes), src, kVbRowCopyBytes, vb_late_bar);
     }
   }
@@ -665,7 +669,7 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
     }
     const float result = sum > 0.f ? acc * (params.out_scale / sum) : 0.f;
     if constexpr (!kFuseVb) {
-      params.out[(static_cast<int64_t>(row) * kHeads + head) * kHeadDimV + split * kDimsPerCta + lane] =
+      params.out[(static_cast<int64_t>(row) * total_heads + h0 + head) * kHeadDimV + split * kDimsPerCta + lane] =
           __float2bfloat16_rn(result);
     } else {
       const uint32_t mine = __bfloat16_as_ushort(__float2bfloat16_rn(result));
@@ -716,23 +720,23 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
       float inv_scale = 0.f;
       const uint8_t sf = ue8m0_from_amax(fmaxf(a, amax_peer[head]), inv_scale);
       if (tig == 0) {
-        uint8_t* dst = params.q_out + static_cast<int64_t>(row) * params.q_out_stride + head * kVHeadDim +
+        uint8_t* dst = params.q_out + static_cast<int64_t>(row) * params.q_out_stride + (h0 + head) * kVHeadDim +
                        split * kVPerCta + group;
         dst[0] = __nv_cvt_float_to_fp8(d[0] * inv_scale, __NV_SATFINITE, __NV_E4M3);
         dst[8] = __nv_cvt_float_to_fp8(d[2] * inv_scale, __NV_SATFINITE, __NV_E4M3);
       }
       if (lane == 0 && (split & 1) == 0) {
-        params.sf_out[swizzle_128x4(row, (head * kVHeadDim + split * kVPerCta) / 32, params.sf_col_blocks)] = sf;
+        params.sf_out[swizzle_128x4(row, ((h0 + head) * kVHeadDim + split * kVPerCta) / 32, params.sf_col_blocks)] = sf;
       }
       if (params.out != nullptr && tig == 0) {
-        __nv_bfloat16* dst = params.out + static_cast<int64_t>(row) * params.out_stride + head * kVHeadDim +
+        __nv_bfloat16* dst = params.out + static_cast<int64_t>(row) * params.out_stride + (h0 + head) * kVHeadDim +
                              split * kVPerCta + group;
         dst[0] = __float2bfloat16_rn(d[0]);
         dst[8] = __float2bfloat16_rn(d[2]);
       }
     } else {
       if (tig == 0) {
-        __nv_bfloat16* dst = params.out + static_cast<int64_t>(row) * params.out_stride + head * kVHeadDim +
+        __nv_bfloat16* dst = params.out + static_cast<int64_t>(row) * params.out_stride + (h0 + head) * kVHeadDim +
                              split * kVPerCta + group;
         dst[0] = __float2bfloat16_rn(d[0]);
         dst[8] = __float2bfloat16_rn(d[2]);
@@ -747,15 +751,16 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
 }  // namespace glm54_back_attn
 
 /**
- * \brief Host launcher: one 16-CTA cluster per query row.
+ * \brief Host launcher: one 16-CTA cluster per (row, group of kHeads heads); HT = the tensors' head count, a
+ * multiple of kHeads (8 / 16 / 64 at TP8 / TP4 / attention-TP1), rows x HT / kHeads <= 65535.
  *
  * run(out, q, kv, indices, seq_lens, kv_b, idx_b, vb_proj, q_out, sf_out, scale_log2, out_scale, smem):
- * - out: [rows, kHeads, 512] bf16 (plain) or [rows, >= kHeads * 256] bf16 (fold); with kMxOut an
+ * - out: [rows, HT, 512] bf16 (plain) or [rows, >= HT * 256] bf16 (fold); with kMxOut an
  *   empty (0-element) tensor skips the bf16 copy.
- * - q: [rows, kHeads, >= 512] bf16 (absorbed nope; unit inner stride, 16 B aligned rows/heads);
- *   q_rope: [rows, kHeads, 64] bf16 likewise (pass q itself when q holds 576 dims).
+ * - q: [rows, HT, >= 512] bf16 (absorbed nope; unit inner stride, 16 B aligned rows/heads);
+ *   q_rope: [rows, HT, 64] bf16 likewise (pass q itself when q holds 576 dims).
  * - kv / kv_b: [slots, 576] e4m3 rows; indices [rows, >= 2048], idx_b [rows, >= 128] int32.
- * - vb_proj: [kHeads, 256, 512] bf16 (fold); q_out [rows, >= kHeads * 256] e4m3 and sf_out the
+ * - vb_proj: [HT, 256, 512] bf16 (fold); q_out [rows, >= HT * 256] e4m3 and sf_out the
  *   swizzled scales (>= 128 x 4 x ceil(cols / 128) bytes per 128 rows, rows >= `rows` kept zero
  *   by the caller) for kMxOut. Unused tensors are not read.
  */
@@ -818,19 +823,22 @@ struct Glm54BackAttn {
     auto PD = SymbolicSize{"rope_dim"};
     auto PR = SymbolicSize{"rope_row_stride"};
     auto PH = SymbolicSize{"rope_head_stride"};
-    TensorMatcher({R, kHeads, QD})  //
+    auto HT = SymbolicSize{"heads"};
+    TensorMatcher({R, HT, QD})  //
         .with_strides({QR, QH, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(q);
-    TensorMatcher({R, kHeads, PD})  //
+    TensorMatcher({R, HT, PD})  //
         .with_strides({PR, PH, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(q_rope);
     CHECK_HOST(QD.unwrap() >= fd::kHeadDimV) << "q holds " << QD.unwrap() << " dims";
+    const int64_t heads = HT.unwrap();
+    CHECK_HOST(heads % kHeads == 0 && heads > 0) << "heads " << heads << " not a multiple of " << kHeads;
     const bool rope_in_q = q_rope.data_ptr() == q.data_ptr();
     CHECK_HOST(rope_in_q ? QD.unwrap() >= fd::kHeadDimQk : PD.unwrap() >= fd::kHeadDimQk - fd::kHeadDimV)
         << "rope dims missing";
@@ -853,11 +861,12 @@ struct Glm54BackAttn {
     const int64_t rows = R.unwrap();
     CHECK_HOST(W.unwrap() >= fd::kTopK) << "indices width " << W.unwrap() << " < " << fd::kTopK;
     CHECK_HOST(B.unwrap() >= rows) << "seq_lens holds " << B.unwrap() << " rows, need " << rows;
-    CHECK_HOST(rows <= 65535) << "rows " << rows << " exceed gridDim.y";
+    CHECK_HOST(rows * (heads / kHeads) <= 65535) << "rows x head groups exceed gridDim.y";
     CHECK_HOST(smem >= kSmemBytes) << "smem " << smem << " below the kernel's " << kSmemBytes;
 
     ba::Params params = {};
     params.q = static_cast<const __nv_bfloat16*>(q.data_ptr());
+    params.head_groups = static_cast<int>(heads / kHeads);
     params.q_row_stride = QR.unwrap();
     params.q_head_stride = QH.unwrap();
     if (rope_in_q) {
@@ -897,8 +906,8 @@ struct Glm54BackAttn {
       params.num_slots_b = SB.unwrap();
     }
     if constexpr (kFuseVb) {
-      static_assert(kHeads == 8, "the v_b fold is the 8-head instance");
-      TensorMatcher({kHeads, ba::kVHeadDim, fd::kHeadDimV})  //
+      static_assert(kHeads == 8, "the v_b fold clusters hold 8 heads");
+      TensorMatcher({HT, ba::kVHeadDim, fd::kHeadDimV})  //
           .with_strides({ba::kVHeadDim * fd::kHeadDimV, fd::kHeadDimV, 1})
           .with_dtype<bf16_t>()
           .with_device(device)
@@ -914,7 +923,7 @@ struct Glm54BackAttn {
             .with_dtype<bf16_t>()
             .with_device(device)
             .verify(out);
-        CHECK_HOST(OW.unwrap() >= kHeads * ba::kVHeadDim) << "out width " << OW.unwrap();
+        CHECK_HOST(OW.unwrap() >= heads * ba::kVHeadDim) << "out width " << OW.unwrap();
         params.out = static_cast<__nv_bfloat16*>(out.data_ptr());
         params.out_stride = OS.unwrap();
       }
@@ -926,8 +935,8 @@ struct Glm54BackAttn {
             .with_dtype<fp8_e4m3_t, uint8_t>()
             .with_device(device)
             .verify(q_out);
-        CHECK_HOST(QW.unwrap() >= kHeads * ba::kVHeadDim) << "q_out width " << QW.unwrap();
-        const int64_t cols = kHeads * ba::kVHeadDim;
+        CHECK_HOST(QW.unwrap() >= heads * ba::kVHeadDim) << "q_out width " << QW.unwrap();
+        const int64_t cols = heads * ba::kVHeadDim;
         const int64_t col_blocks = (cols / 32 + 3) / 4;
         CHECK_HOST(sf_out.numel() >= ((rows + 127) / 128) * 512 * col_blocks) << "sf_out too small";
         params.q_out = static_cast<uint8_t*>(q_out.data_ptr());
@@ -936,7 +945,7 @@ struct Glm54BackAttn {
         params.sf_col_blocks = col_blocks;
       }
     } else {
-      TensorMatcher({R, kHeads, fd::kHeadDimV})  //
+      TensorMatcher({R, HT, fd::kHeadDimV})  //
           .with_dtype<bf16_t>()
           .with_device(device)
           .verify(out);
@@ -945,7 +954,7 @@ struct Glm54BackAttn {
     if (rows == 0) return;
     ensure_smem_limit(device.unwrap().device_id, smem);
     LaunchKernel(
-        dim3(fd::kSplits, static_cast<uint32_t>(rows), 1),
+        dim3(fd::kSplits, static_cast<uint32_t>(rows * params.head_groups), 1),
         dim3(fd::kThreads, 1, 1),
         device.unwrap(),
         static_cast<std::size_t>(smem))
