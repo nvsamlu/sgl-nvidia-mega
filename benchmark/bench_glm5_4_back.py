@@ -152,11 +152,29 @@ def main():
                 return f
 
             if H != 8:
+                # 16 heads as 2R rows of 8 heads (each head half its own cluster); in-kernel this is row >> 1 for
+                # the index lists, here the lists are pre-duplicated outside the timed call.
+                q8 = qb.view(rows * 2, 8, 576)
+                idx2 = idx.repeat_interleave(2, 0).contiguous()
+                win2 = win.repeat_interleave(2, 0).contiguous()
+                seq2 = seq.repeat_interleave(2, 0).contiguous()
+
+                def split8(dual):
+                    def f():
+                        return BA.decode(q8, kv, idx2, seq2, sm_scale, kv_b=kvb if dual else None,
+                                         idx_b=win2 if dual else None)
+                    return f
+
+                o8 = split8(True)().view(rows, H, 512)
+                torch.cuda.synchronize()
+                rec["split8_dual_rms"] = rel(o8, ref(True))
                 rec["us_cold"] = {
                     "stock_attn": timed(lambda: stock(False), flush, a.iters),
                     "stock_attn_dual": timed(lambda: stock(True), flush, a.iters),
                     "back_attn": timed(back(False, False), flush, a.iters),
                     "back_attn_dual": timed(back(True, False), flush, a.iters),
+                    "back_split8": timed(split8(False), flush, a.iters),
+                    "back_split8_dual": timed(split8(True), flush, a.iters),
                 }
                 print(json.dumps(rec), flush=True)
                 results.append(rec)
