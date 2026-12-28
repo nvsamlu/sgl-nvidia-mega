@@ -175,8 +175,48 @@ def make_inputs(heads, rows_alloc, dev, seed=0):
         "s3": scales((qb, F.KB3), 114, 118),
         "w_kc": (torch.randn((heads, F.NOPE, F.KVL), generator=gen) * 0.05).to(torch.bfloat16).to(dev),
         "gamma": (1.0 + 0.1 * torch.randn((F.QA,), generator=gen)).to(torch.bfloat16).to(dev),
+        "gamma_kv": (1.0 + 0.1 * torch.randn((F.KVA,), generator=gen)).to(torch.bfloat16).to(dev),
     }
+    # MRoPE: theta 8e6 over 32 pairs, sections [8, 12, 12] -> axis per pair; distinct t/h/w positions to exercise it
+    inv = 8e6 ** (-torch.arange(0, 64, 2, dtype=torch.float64) / 64)
+    pos = torch.arange(65536, dtype=torch.float64)[:, None] * inv[None]
+    d["cos_sin"] = torch.cat([pos.cos(), pos.sin()], 1).to(torch.bfloat16).to(dev)
+    axis = [0] * 8 + [1] * 12 + [2] * 12
+    bits = sum(ax << (2 * j) for j, ax in enumerate(axis))
+    d["axis"] = axis
+    d["axis_bits"] = bits - ((bits >> 63) << 64)
+    d["positions"] = torch.randint(1000, 60000, (3, rows_alloc), generator=gen, dtype=torch.int64).to(dev)
+    d["loc"] = torch.randperm(4096, generator=gen)[:rows_alloc].to(torch.int64).to(dev)
+    d["kv_buf"] = torch.zeros(4096, 576, dtype=torch.uint8, device=dev)
     return d
+
+
+def load_real(d, model, layer, heads, dev):
+    """Replace the weights with the checkpoint's (TP rank 0 heads)."""
+    import os
+
+    from safetensors import safe_open
+
+    from sgl_nvidia_mega.glm5_4.sm103.attention import front as F
+
+    wm = json.load(open(os.path.join(model, "model.safetensors.index.json")))["weight_map"]
+    pre = f"model.language_model.layers.{layer}.self_attn."
+
+    def get(k):
+        with safe_open(os.path.join(model, wm[pre + k]), "pt") as h:
+            return h.get_tensor(pre + k).to(dev)
+
+    d["w1"] = torch.cat([get("q_a_proj.weight"), get("kv_a_proj_with_mqa.weight")]).view(torch.uint8).contiguous()
+    d["s1"] = torch.cat([get("q_a_proj.weight_scale_inv"), get("kv_a_proj_with_mqa.weight_scale_inv")]).view(
+        torch.uint8).contiguous()
+    nq = heads * F.QKH
+    d["w3"] = get("q_b_proj.weight")[:nq].view(torch.uint8).contiguous()
+    d["s3"] = get("q_b_proj.weight_scale_inv")[:nq].view(torch.uint8).contiguous()
+    kvb = deq(get("kv_b_proj.weight").view(torch.uint8), get("kv_b_proj.weight_scale_inv").view(torch.uint8))
+    d["w_kc"] = kvb.view(64, F.NOPE + 256, F.KVL)[:heads, : F.NOPE].to(torch.bfloat16).contiguous()
+    d["gamma"] = get("q_a_layernorm.weight").to(torch.bfloat16)
+    d["gamma_kv"] = get("kv_a_layernorm.weight").to(torch.bfloat16)
+    return {"w1": list(d["w1"].shape), "w3": list(d["w3"].shape), "w_kc": list(d["w_kc"].shape)}
 
 
 def deq(u8, sf):
@@ -197,7 +237,7 @@ def reference_check(d, outs, rows, heads, eps):
     res["qkv_a"] = cmp(got1, ref1)
     qa = got1[:, : F.QA].float()
     rstd = torch.rsqrt(qa.pow(2).mean(-1, keepdim=True) + eps)
-    y = qa * rstd * d["gamma"].float()
+    y = ((qa * d["gamma"].float()) * rstd).to(torch.bfloat16).float()  # stock: bf16((x * w) * r)
     blk = y.view(rows, F.KB3, 32)
     amax = blk.abs().amax(-1, keepdim=True)
     e = torch.ceil(torch.log2(amax / 448.0)).clamp(min=-126)
@@ -211,6 +251,34 @@ def reference_check(d, outs, rows, heads, eps):
     ref4 = torch.einsum("rhk,hkn->rhn", qn, d["w_kc"].double()).float().to(torch.bfloat16)
     got4 = outs["q"][:rows]
     res["absorb"] = cmp(got4, ref4)
+    if "kv_buf" in outs:
+        bf = torch.bfloat16
+
+        def rope(x, r):  # x [rows, ..., 64] bf16 -> rotated bf16, stock rotate_pair
+            j = torch.arange(32, device=x.device)
+            ax = torch.tensor(d["axis"], device=x.device)
+            p = d["positions"][ax[None, :], torch.arange(rows, device=x.device)[:, None]]  # [rows, 32]
+            c = d["cos_sin"][p, j[None, :]].float()
+            s_ = d["cos_sin"][p, 32 + j[None, :]].float()
+            shape = [rows] + [1] * (x.dim() - 2) + [32]
+            c, s_ = c.view(shape), s_.view(shape)
+            x0, x1 = x[..., 0::2].float(), x[..., 1::2].float()
+            t = (s_ * x1).to(bf).float()
+            u = (c * x1).to(bf).float()
+            o = torch.stack([(c * x0 - t).to(bf), (s_ * x0 + u).to(bf)], -1)
+            return o.flatten(-2)
+
+        kv = got1[:, F.QA: F.QA + F.KVA].float()
+        rs = torch.rsqrt(kv.pow(2).mean(-1, keepdim=True) + eps)
+        yk = ((kv * d["gamma_kv"].float()) * rs).to(bf).float().to(torch.float8_e4m3fn).view(torch.uint8)
+        kr = rope(got1[:, F.QA + F.KVA:], None).float().to(torch.float8_e4m3fn).view(torch.uint8)
+        row = outs["kv_buf"][d["loc"][:rows]]
+        res["kv_nope_bytes_equal"] = round((row[:, : F.KVA] == yk).float().mean().item(), 4)
+        res["kv_rope_bytes_equal"] = round((row[:, F.KVA:] == kr).float().mean().item(), 4)
+        e4 = lambda u8: u8.view(torch.float8_e4m3fn).float()
+        res["kv_row_max_rel"] = round(((e4(row[:, : F.KVA]) - e4(yk)).abs().max() / e4(yk).abs().max()).item(), 5)
+        qr = rope(got3.view(rows, heads, F.QKH)[..., F.NOPE:], None)
+        res["q_rope"] = cmp(outs["q_rope"][:rows], qr)
     return res
 
 
@@ -236,6 +304,8 @@ def main():
     ap.add_argument("--layer", type=int, default=30)
     ap.add_argument("--out", default=None)
     ap.add_argument("--mma-rate", action="store_true")
+    ap.add_argument("--real-layer", type=int, default=None)
+    ap.add_argument("--model", default="/model")
     a = ap.parse_args()
 
     if a.list_keys:
@@ -277,9 +347,11 @@ def main():
 
                 t0 = time.time()
                 kern = cute.compile(F.Front(heads=heads, max_rows=max_rows, eps=a.eps), *([z] * 9), one,
-                                    cuda.CUstream(0))
+                                    z, z, one, z, z, z, one, z, z, z, cuda.CUstream(0))
                 rec["compile_s"] = round(time.time() - t0, 1)
                 d = make_inputs(heads, max_rows, dev)
+                if a.real_layer is not None:
+                    rec["real"] = load_real(d, a.model, a.real_layer, heads, dev)
                 blob = F.pack_front_weights(d["w1"], d["s1"], d["w3"], d["s3"], d["w_kc"])
                 qa = torch.zeros(max_rows, F.NA, dtype=torch.bfloat16, device=dev)
                 qb = torch.zeros(max_rows, heads * F.QKH, dtype=torch.bfloat16, device=dev)
@@ -291,14 +363,20 @@ def main():
                 for r in range(max_rows):
                     sw[:, r % 32, r // 32, :] = d["x_sf"][r].view(F.KB1 // 4, 4)
                 args = [Int64(t.data_ptr()) for t in (blob, d["x"], sw, d["gamma"], qa, qb, qo, cnt, st)]
+                qr = torch.zeros(max_rows, heads, F.ROPE, dtype=torch.bfloat16, device=dev)
+                kv_args = [Int64(d["gamma_kv"].data_ptr()), Int64(d["kv_buf"].data_ptr()), Int32(576),
+                           Int64(d["loc"].data_ptr()), Int64(-1), Int64(d["positions"].data_ptr()),
+                           Int32(d["positions"].stride(0)), Int64(d["cos_sin"].data_ptr()), Int64(d["axis_bits"]),
+                           Int64(qr.data_ptr())]
 
                 def run_front():
-                    kern(*args, Int32(rows), cs)
+                    kern(*args, Int32(rows), *kv_args, cs)
 
                 run_front()
                 torch.cuda.synchronize()
                 rec["counters_reset"] = bool((cnt == 0).all().item())
-                rec["check"] = reference_check(d, {"qa": qa, "qb": qb, "q": qo}, rows, heads, a.eps)
+                rec["check"] = reference_check(d, {"qa": qa, "qb": qb, "q": qo, "kv_buf": d["kv_buf"], "q_rope": qr},
+                                               rows, heads, a.eps)
                 # replay stability: a second launch gives the same bits
                 q1 = qo.clone()
                 run_front()

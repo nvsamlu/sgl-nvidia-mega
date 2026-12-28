@@ -72,7 +72,9 @@ BLOB = max(2 * W1_BYTES, W4_OFF + 4 * W4_BYTES)  # 202752
 C_QA, C_KV, C_DONE = 0, 1, 2
 C_HEAD = 4
 MAX_HEADS = 16
-N_COUNTERS = C_HEAD + MAX_HEADS
+C_ROPE = C_HEAD + MAX_HEADS  # per head: q_b rope tiles done (4)
+C_KVW = C_ROPE + MAX_HEADS  # CTAs [0, SPLIT) done with their KV rows and q_pe heads
+N_COUNTERS = C_KVW + 1
 # stamps (u64): 0 CTA0 entry, 1 CTA0 after the dependency wait, 2 q_a ready (CTA SPLIT), 3 its head ready
 # (CTA SPLIT warp 0), 4 last CTA done
 N_STAMPS = 16  # 5: the bench's stand-in end; 6-15: phase marks of CTA SPLIT (mark())
@@ -81,6 +83,8 @@ CHUNK = 6  # qkv_a K blocks whose A fragments are loaded together
 
 assert KB1 % WARPS == 0 and KB3 % WARPS == 0
 assert SPLIT + NT1_QA + (NT1 - NT1_QA - 2 * SPLIT) == GRID
+KV_TILE_CTAS = SPLIT + (NT1 - NT1_QA - 2 * SPLIT)  # CTAs that count C_KV (24)
+ROPE_TILES = NT3_HEAD - NOPE_TILES  # 4
 
 
 def layout(heads: int):
@@ -100,6 +104,28 @@ def ld_cg_v2_u32(addr):
 def pow2_bits(e):
     """FP32 2^(e - 127) for a biased exponent 1 <= e <= 254 (Int32)."""
     return core.bits_f32(Uint32(e << Int32(23)))
+
+
+@cute.jit
+def bf16r(v):
+    """FP32 -> BF16 (RN) -> FP32."""
+    return core.bf16_to_f32(core.cvt_rn_bf16_f32(v))
+
+
+def rope_pair(x0, x1, c, s):
+    """Stock glm_loop_decode_prep rotate_pair in BF16 arithmetic: (hfma(c, x0, -hmul(s, x1)), hfma(s, x0, hmul(c, x1)));
+    the FP32 FMA + one BF16 rounding may differ from __hfma by a double rounding (rare 1 ulp)."""
+    t = bf16r(s * x1)
+    u = bf16r(c * x1)
+    return bf16r(core.fma_rn(c, x0, Float32(0.0) - t)), bf16r(core.fma_rn(s, x0, u))
+
+
+def rope_cs(positions: Int64, pstride: Int32, cos_sin: Int64, axis_bits: Int64, r: Int32, lane: Int32):
+    """cos / sin (FP32 of the BF16 cache) of pair ``lane`` for row ``r``: MRoPE axis from ``axis_bits``."""
+    axis = (axis_bits >> Int64(lane * Int32(2))) & Int64(3)
+    pos = core.ld_global_s64(positions + (axis * Int64(pstride) + Int64(r)) * Int64(8))
+    cs = cos_sin + (pos * Int64(ROPE) + Int64(lane)) * Int64(2)
+    return core.bf16_to_f32(core.ld_global_u16(cs)), core.bf16_to_f32(core.ld_global_u16(cs + Int64(ROPE)))
 
 
 @cute.jit
@@ -136,9 +162,20 @@ class Front:
         counters: Int64,  # u32 [N_COUNTERS], zero before the first launch
         stamps: Int64,  # u64 [N_STAMPS]
         rows: Int32,
+        gamma_kv: Int64,  # bf16 [KVA]: kv_a_layernorm.weight
+        kv_buf: Int64,  # u8 [slots, kv_stride]: this layer's KV rows (512 e4m3 latent + 64 e4m3 rope)
+        kv_stride: Int32,  # bytes
+        loc: Int64,  # int64 [rows]: KV row id of each row (skip_loc: not written)
+        skip_loc: Int64,
+        positions: Int64,  # int64 [3, pstride]: MRoPE (t, h, w) positions
+        pstride: Int32,
+        cos_sin: Int64,  # bf16 [max_pos, 64]: cos of pair j at j, sin at 32 + j
+        axis_bits: Int64,  # 2 bits per pair: its MRoPE axis
+        q_rope: Int64,  # bf16 [rows, heads, ROPE]: rotated q_pe
         stream: cuda.CUstream,
     ):
-        self.kernel(blob, x, x_sf, gamma, qa_out, qb_out, q_out, counters, stamps, rows).launch(
+        self.kernel(blob, x, x_sf, gamma, qa_out, qb_out, q_out, counters, stamps, rows, gamma_kv, kv_buf, kv_stride,
+                    loc, skip_loc, positions, pstride, cos_sin, axis_bits, q_rope).launch(
             grid=[GRID, 1, 1],
             block=[THREADS, 1, 1],
             stream=stream,
@@ -204,6 +241,16 @@ class Front:
         counters: Int64,
         stamps: Int64,
         rows: Int32,
+        gamma_kv: Int64,
+        kv_buf: Int64,
+        kv_stride: Int32,
+        loc: Int64,
+        skip_loc: Int64,
+        positions: Int64,
+        pstride: Int32,
+        cos_sin: Int64,
+        axis_bits: Int64,
+        q_rope: Int64,
     ):
         NB = self.nb
         QB = self.heads * QKH
@@ -381,8 +428,8 @@ class Front:
                     for w in cutlass.range_constexpr(4):
                         f0, f1 = core.bf16x2_to_f32x2(xs[nb][kk][w])
                         g0, g1 = core.bf16x2_to_f32x2(gvs[kk][w])
-                        y.append(f0 * rstd[nb] * g0)
-                        y.append(f1 * rstd[nb] * g1)
+                        y.append(bf16r((f0 * g0) * rstd[nb]))
+                        y.append(bf16r((f1 * g1) * rstd[nb]))
                     amax = core.abs_f32(y[0])
                     for e in cutlass.range_constexpr(1, 8):
                         amax = core.max_f32(amax, core.abs_f32(y[e]))
@@ -440,6 +487,8 @@ class Front:
                     self.reduce_store(scratch_s, tid, qb_out, Int32(QB), tile * Int32(TILE), rows)
                     if (tile % Int32(NT3_HEAD)) < Int32(NOPE_TILES):
                         self.count(tid, counters, Int32(C_HEAD) + tile // Int32(NT3_HEAD))
+                    else:
+                        self.count(tid, counters, Int32(C_ROPE) + tile // Int32(NT3_HEAD))
                     self.mark(cta, tid, stamps, Int32(13))
 
             # ---------------- P4: W_UK absorb, one warp per tile ----------------
@@ -470,6 +519,73 @@ class Front:
                         if n < rows:
                             qoff = (Int64(n) * Int64(self.heads * KVL) + Int64(head) * Int64(KVL) + Int64(f)) * Int64(2)
                             core.st_global_b16(q_out + qoff, core.cvt_rn_bf16_f32(cacc[e]))
+
+        else:
+            # ---------------- P2 (CTAs [0, SPLIT)): KV row + q_pe MRoPE, as stock glm_loop_decode_prep ----------------
+            p2_gk = []
+            for h2 in cutlass.range_constexpr(2):
+                p2_gk.append(core.ld_global_nc_v4(gamma_kv + (Int64(lane) * Int64(16) + Int64(h2 * 8)) * Int64(2)))
+            if tid == Int32(0):
+                spin_until(counters + Int64(4 * C_KV), Int32(KV_TILE_CTAS))
+            core.sync_threads()
+            for k in cutlass.range_constexpr((16 + SPLIT - 1) // SPLIT):
+                r = cta + Int32(k * SPLIT)
+                if (r < rows) & (warp == Int32(0)):
+                    p2_row = qa_out + Int64(r) * Int64(NA * 2)
+                    p2_xv = [sys_ops.ld_cg_v4_u32(p2_row + (Int64(QA) + Int64(lane) * Int64(16) + Int64(h2 * 8)) * Int64(2))
+                          for h2 in range(2)]
+                    p2_kp = core.ld_global_u32(p2_row + (Int64(QA + KVA) + Int64(lane) * Int64(2)) * Int64(2))
+                    p2_c, p2_s = rope_cs(positions, pstride, cos_sin, axis_bits, r, lane)
+                    p2_loc = core.ld_global_s64(loc + Int64(r) * Int64(8))
+                    p2_kx = []
+                    for h2 in cutlass.range_constexpr(2):
+                        for w in cutlass.range_constexpr(4):
+                            p2_f0, p2_f1 = core.bf16x2_to_f32x2(p2_xv[h2][w])
+                            p2_kx.append(p2_f0)
+                            p2_kx.append(p2_f1)
+                    p2_ss = Float32(0.0)
+                    for e in cutlass.range_constexpr(16):
+                        p2_ss = core.fma_rn(p2_kx[e], p2_kx[e], p2_ss)
+                    for o in cutlass.range_constexpr(5):
+                        p2_ss = p2_ss + cute.arch.shuffle_sync_bfly(p2_ss, 1 << o)
+                    p2_rs = core.rsqrt_approx(p2_ss * Float32(1.0 / KVA) + Float32(self.eps))
+                    p2_words = []
+                    for h2 in cutlass.range_constexpr(2):
+                        for w in cutlass.range_constexpr(2):
+                            p2_bb = []
+                            for u in cutlass.range_constexpr(2):
+                                p2_g0, p2_g1 = core.bf16x2_to_f32x2(p2_gk[h2][2 * w + u])
+                                p2_x0 = p2_kx[h2 * 8 + (2 * w + u) * 2]
+                                p2_x1 = p2_kx[h2 * 8 + (2 * w + u) * 2 + 1]
+                                p2_bb.append(Uint32(core.cvt_rn_satfinite_e4m3x2_f32(bf16r((p2_x0 * p2_g0) * p2_rs),
+                                                                                  bf16r((p2_x1 * p2_g1) * p2_rs))))
+                            p2_words.append(p2_bb[0] | (p2_bb[1] << Uint32(16)))
+                    p2_k0, p2_k1 = core.bf16x2_to_f32x2(p2_kp)
+                    p2_o0, p2_o1 = rope_pair(p2_k0, p2_k1, p2_c, p2_s)
+                    if p2_loc != skip_loc:
+                        p2_dst = kv_buf + p2_loc * Int64(kv_stride)
+                        core.st_global_v4(p2_dst + Int64(lane) * Int64(16), p2_words)
+                        core.st_global_b16(p2_dst + Int64(KVA) + Int64(lane) * Int64(2),
+                                           core.cvt_rn_satfinite_e4m3x2_f32(p2_o0, p2_o1))
+            for k in cutlass.range_constexpr((MAX_HEADS + SPLIT - 1) // SPLIT):
+                p2_h = cta + Int32(k * SPLIT)
+                if p2_h < Int32(self.heads):
+                    if tid == Int32(0):
+                        spin_until(counters + (Int64(C_ROPE) + Int64(p2_h)) * Int64(4), Int32(ROPE_TILES))
+                    core.sync_threads()
+                    for nb in cutlass.range_constexpr(NB):
+                        r = warp + Int32(nb * 8)
+                        if r < rows:
+                            p2_qsrc = qb_out + (Int64(r) * Int64(QB) + Int64(p2_h) * Int64(QKH) + Int64(NOPE)
+                                            + Int64(lane) * Int64(2)) * Int64(2)
+                            p2_qv = sys_ops.ld_cg_u32(p2_qsrc)
+                            p2_c, p2_s = rope_cs(positions, pstride, cos_sin, axis_bits, r, lane)
+                            p2_x0, p2_x1 = core.bf16x2_to_f32x2(p2_qv)
+                            p2_o0, p2_o1 = rope_pair(p2_x0, p2_x1, p2_c, p2_s)
+                            p2_dq = q_rope + ((Int64(r) * Int64(self.heads) + Int64(p2_h)) * Int64(ROPE)
+                                           + Int64(lane) * Int64(2)) * Int64(2)
+                            core.st_global_u32(p2_dq, core.cvt_rn_bf16x2_f32(p2_o0, p2_o1))
+            self.count(tid, counters, Int32(C_KVW))
 
         # ---------------- done: the last CTA resets the flags for the next launch ----------------
         core.sync_threads()
