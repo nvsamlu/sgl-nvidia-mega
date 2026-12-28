@@ -120,7 +120,19 @@ struct Params {
   int64_t sf_col_blocks;
   // Query heads = head_groups x kHeads; cluster y = row * head_groups + group (heads [group * kHeads, +kHeads)).
   int head_groups;
+  // kFlagWait: the front's handoff counters instead of griddepcontrol.wait: hand[h] >= hand_head_target for each of
+  // this cluster's heads (absorb tiles + q_pe), hand[kHandKv] >= hand_kv_target (KV rows written); every CTA then
+  // counts hand[kHandDone] and the last one resets hand[0 .. kHandDone] for the next launch.
+  uint32_t* hand;
+  uint32_t hand_head_target;
+  uint32_t hand_kv_target;
+  // Bench only (null in service): per CTA u64 globaltimer [entry, inputs released, body done, exit].
+  uint64_t* dbg;
 };
+
+inline constexpr int kHandHeads = 64;
+inline constexpr int kHandKv = kHandHeads;
+inline constexpr int kHandDone = kHandHeads + 1;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
@@ -130,8 +142,37 @@ SGL_DEVICE void ldmatrix_x2_trans(uint32_t (&r)[2], uint32_t addr) {
                : "r"(addr));
 }
 
+SGL_DEVICE uint64_t globaltimer_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %globaltimer;\n" : "=l"(t));
+  return t;
+}
+
 SGL_DEVICE void prefetch_l2(const void* src, uint32_t bytes) {
   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(src), "r"(bytes) : "memory");
+}
+
+SGL_DEVICE uint32_t ld_acquire_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+SGL_DEVICE uint32_t atom_add_acq_rel_u32(uint32_t* p, uint32_t x) {
+  uint32_t old;
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;\n" : "=r"(old) : "l"(p), "r"(x) : "memory");
+  return old;
+}
+
+SGL_DEVICE void st_relaxed_u32(uint32_t* p, uint32_t v) {
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;\n" ::"l"(p), "r"(v) : "memory");
+}
+
+SGL_DEVICE void spin_at_least(const uint32_t* p, uint32_t target) {
+  const uint64_t t0 = globaltimer_ns();
+  while (ld_acquire_u32(p) < target) {
+    if (globaltimer_ns() - t0 > 2000000000ull) __trap();
+  }
 }
 
 SGL_DEVICE uint32_t bf16x2_to_half2(uint32_t w) {
@@ -226,7 +267,7 @@ SGL_DEVICE void vb_rows(float (&d)[4], uint32_t a_addr, const uint32_t* o_words,
  * PDL as GLM-5.3's kernel: before `griddepcontrol.wait` only shared memory, the cluster
  * barrier and weights (v_b) are touched.
  */
-template <int kHeads, bool kUsePDL, bool kFuseVb, bool kMxOut, bool kDual>
+template <int kHeads, bool kUsePDL, bool kFuseVb, bool kMxOut, bool kDual, bool kFlagWait = false>
 __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
     glm54_back_attn_kernel(const __grid_constant__ Params params) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -246,6 +287,9 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
   const int row = static_cast<int>(blockIdx.y) / params.head_groups;
   const int h0 = (static_cast<int>(blockIdx.y) - row * params.head_groups) * kHeads;
   const int total_heads = params.head_groups * kHeads;
+  uint64_t* const dbg =
+      params.dbg != nullptr && tid == 0 ? params.dbg + (blockIdx.y * gridDim.x + blockIdx.x) * 4 : nullptr;
+  if (dbg != nullptr) dbg[0] = globaltimer_ns();
 
   uint8_t* k_tile = smem + L::kKTile;
   __half* q_tile = reinterpret_cast<__half*>(smem + L::kQTile);
@@ -309,7 +353,31 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
     }
   }
 
-  device::PDLWaitPrimary<kUsePDL>();
+  if constexpr (kFlagWait) {
+    // The front publishes q (absorb + q_pe) per head and the KV rows with release counts: acquiring them orders
+    // every input after the front's own dependency wait, so griddepcontrol.wait is not needed.
+    // Warp 0 polls all its words at once (lane h < kHeads: head h0 + h; lane kHeads: the KV rows): one L2 round
+    // trip per poll, not one per word (serial acquires cost ~0.3 us each).
+    static_assert(kHeads < 32, "one lane per word");
+    if (warp == 0) {
+      const uint32_t* word = lane < kHeads ? params.hand + h0 + lane : params.hand + kHandKv;
+      const uint32_t target = lane < kHeads ? params.hand_head_target : params.hand_kv_target;
+      bool ready = lane > kHeads;
+      const uint64_t t0 = globaltimer_ns();
+      while (!__all_sync(0xffffffffU, ready)) {
+        if (!ready) {
+          ready = ld_acquire_u32(word) >= target;
+          if (!ready && globaltimer_ns() - t0 > 2000000000ull) __trap();
+        }
+      }
+    }
+    __syncthreads();
+    // The KV rows are read by bulk copies (async proxy) after a generic-proxy acquire.
+    asm volatile("fence.proxy.async.global;\n" ::: "memory");
+  } else {
+    device::PDLWaitPrimary<kUsePDL>();
+  }
+  if (dbg != nullptr) dbg[1] = globaltimer_ns();
 
   uint4 q_raw[L::kQChunksPerThread];
 #pragma unroll
@@ -743,6 +811,23 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
       }
     }
   }
+  if (dbg != nullptr) dbg[2] = globaltimer_ns();
+  if constexpr (kFlagWait) {
+    // Arrival count off the critical path: every CTA is past its poll here; the last one zeroes the words for the
+    // next launch (the next producer increments them only after this grid completes).
+    if (tid == 0) {
+      const uint32_t total = gridDim.x * gridDim.y;
+      if (atom_add_acq_rel_u32(params.hand + kHandDone, 1u) == total - 1) {
+        for (int i = 0; i <= kHandDone; ++i) {
+          st_relaxed_u32(params.hand + i, 0u);
+        }
+      }
+    }
+    // Keep stream order transitive: this grid completes only after the front has (its counter reset and tail),
+    // so the next kernels' dependency waits cover both. Returns at once when the front is long done.
+    device::PDLWaitPrimary<kUsePDL>();
+  }
+  if (dbg != nullptr) dbg[3] = globaltimer_ns();
 #else
   __trap();
 #endif
@@ -764,10 +849,11 @@ __global__ void __launch_bounds__(kThreads, kHeads == 8 && !kFuseVb ? 2 : 1)
  *   swizzled scales (>= 128 x 4 x ceil(cols / 128) bytes per 128 rows, rows >= `rows` kept zero
  *   by the caller) for kMxOut. Unused tensors are not read.
  */
-template <int kHeads, bool kUsePDL, bool kFuseVb, bool kMxOut, bool kDual>
+template <int kHeads, bool kUsePDL, bool kFuseVb, bool kMxOut, bool kDual, bool kFlagWait = false>
 struct Glm54BackAttn {
   using Layout = glm54_back_attn::Layout<kHeads, kDual>;
-  static constexpr auto kKernel = glm54_back_attn::glm54_back_attn_kernel<kHeads, kUsePDL, kFuseVb, kMxOut, kDual>;
+  static constexpr auto kKernel =
+      glm54_back_attn::glm54_back_attn_kernel<kHeads, kUsePDL, kFuseVb, kMxOut, kDual, kFlagWait>;
   static constexpr int64_t kSmemBytes = [] {
     if constexpr (kFuseVb) {
       return static_cast<int64_t>(glm54_back_attn::FoldLayout<kHeads, kDual>::kBytes);
@@ -804,6 +890,10 @@ struct Glm54BackAttn {
       tvm::ffi::TensorView vb_proj,
       tvm::ffi::TensorView q_out,
       tvm::ffi::TensorView sf_out,
+      tvm::ffi::TensorView hand,
+      int64_t hand_head_target,
+      int64_t hand_kv_target,
+      tvm::ffi::TensorView dbg,
       double scale_log2,
       double out_scale,
       int64_t smem) {
@@ -951,6 +1041,13 @@ struct Glm54BackAttn {
           .verify(out);
       params.out = static_cast<__nv_bfloat16*>(out.data_ptr());
     }
+    if constexpr (kFlagWait) {
+      CHECK_HOST(heads <= ba::kHandHeads) << "hand counters cover " << ba::kHandHeads << " heads";
+      params.hand = static_cast<uint32_t*>(hand.data_ptr());
+      params.hand_head_target = static_cast<uint32_t>(hand_head_target);
+      params.hand_kv_target = static_cast<uint32_t>(hand_kv_target);
+    }
+    params.dbg = dbg.data_ptr() == hand.data_ptr() ? nullptr : static_cast<uint64_t*>(dbg.data_ptr());
     if (rows == 0) return;
     ensure_smem_limit(device.unwrap().device_id, smem);
     LaunchKernel(

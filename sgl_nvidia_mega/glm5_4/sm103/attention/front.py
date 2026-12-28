@@ -75,6 +75,15 @@ MAX_HEADS = 16
 C_ROPE = C_HEAD + MAX_HEADS  # per head: q_b rope tiles done (4)
 C_KVW = C_ROPE + MAX_HEADS  # CTAs [0, SPLIT) done with their KV rows and q_pe heads
 N_COUNTERS = C_KVW + 1
+# Flag handoff to the back unit (handoff=True): u32 words at counters[HAND_OFF:] in back_attn's layout
+# (``back_attn.HAND_WORDS``): per head, one count per finished absorb tile (32) and one for its q_pe (1); word 64
+# counts the split CTAs (KV rows written). Each CTA adds its counts after its exit fence (release pattern). The front
+# never resets them: the back's last CTA does.
+HAND_OFF = 64
+HAND_KV = 64
+HAND_HEAD_TARGET = 32 + 1  # NT4_HEAD absorb tiles + the q_pe head
+HAND_KV_TARGET = 12  # SPLIT
+COUNTER_WORDS = HAND_OFF + 66
 # stamps (u64): 0 CTA0 entry, 1 CTA0 after the dependency wait, 2 q_a ready (CTA SPLIT), 3 its head ready
 # (CTA SPLIT warp 0), 4 last CTA done
 N_STAMPS = 16  # 5: the bench's stand-in end; 6-15: phase marks of CTA SPLIT (mark())
@@ -82,6 +91,7 @@ DEADLINE_NS = 2_000_000_000
 CHUNK = 6  # qkv_a K blocks whose A fragments are loaded together
 
 assert KB1 % WARPS == 0 and KB3 % WARPS == 0
+assert HAND_HEAD_TARGET == NT4_HEAD + 1 and HAND_KV_TARGET == SPLIT
 assert SPLIT + NT1_QA + (NT1 - NT1_QA - 2 * SPLIT) == GRID
 KV_TILE_CTAS = SPLIT + (NT1 - NT1_QA - 2 * SPLIT)  # CTAs that count C_KV (24)
 ROPE_TILES = NT3_HEAD - NOPE_TILES  # 4
@@ -140,7 +150,8 @@ def spin_until(addr: Int64, target: Int32):
 
 
 class Front:
-    def __init__(self, *, heads: int = 16, max_rows: int = 8, eps: float = 1e-5, use_pdl: bool = True):
+    def __init__(self, *, heads: int = 16, max_rows: int = 8, eps: float = 1e-5, use_pdl: bool = True,
+                 handoff: bool = False):
         if max_rows not in (8, 16):
             raise ValueError("max_rows: 8 or 16")
         self.heads = heads
@@ -148,6 +159,7 @@ class Front:
         self.nb = max_rows // 8
         self.eps = eps
         self.use_pdl = use_pdl
+        self.handoff = handoff
 
     @cute.jit
     def __call__(
@@ -585,12 +597,29 @@ class Front:
                             p2_dq = q_rope + ((Int64(r) * Int64(self.heads) + Int64(p2_h)) * Int64(ROPE)
                                            + Int64(lane) * Int64(2)) * Int64(2)
                             core.st_global_u32(p2_dq, core.cvt_rn_bf16x2_f32(p2_o0, p2_o1))
+            if (cta == Int32(0)) & (tid == Int32(0)):
+                core.st_global_u64(stamps + Int64(15 * 8), sys_ops.globaltimer())
             self.count(tid, counters, Int32(C_KVW))
 
         # ---------------- done: the last CTA resets the flags for the next launch ----------------
         core.sync_threads()
         if tid == Int32(0):
             sys_ops.fence_acq_rel_gpu()
+            if cutlass.const_expr(self.handoff):
+                # Handoff counts ride on this CTA's one exit fence (fence + relaxed RMW = release): its absorb tiles'
+                # heads (workers) or its KV rows + q_pe heads (split CTAs). Per-warp / per-phase release adds cost
+                # an extra gpu fence each (+0.5 us on the front's tail, k44).
+                if is_worker:
+                    for k in cutlass.range_constexpr(4):
+                        if Int32(k) < n4:
+                            hh = (j + Int32(k * WORKERS)) // Int32(NT4_HEAD)
+                            sys_ops.atom_add_u32(counters + (Int64(HAND_OFF) + Int64(hh)) * Int64(4), Uint32(1))
+                else:
+                    sys_ops.atom_add_u32(counters + Int64(4 * (HAND_OFF + HAND_KV)), Uint32(1))
+                    for k in cutlass.range_constexpr((MAX_HEADS + SPLIT - 1) // SPLIT):
+                        if cta + Int32(k * SPLIT) < Int32(self.heads):
+                            sys_ops.atom_add_u32(
+                                counters + (Int64(HAND_OFF) + Int64(cta + Int32(k * SPLIT))) * Int64(4), Uint32(1))
             prev = sys_ops.atom_add_acq_rel_gpu_u32(counters + Int64(4 * C_DONE), Uint32(1))
             if prev == Uint32(GRID - 1):
                 for w in cutlass.range_constexpr(N_COUNTERS):

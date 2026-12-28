@@ -20,17 +20,20 @@ TOPK = 2048
 V_HEAD = 256
 
 _modules: Dict[Tuple, Any] = {}
+# Front -> back flag handoff (``hand=(counters, head_target, kv_target)``): u32 words [0, 64) per query head,
+# 64 the KV rows, 65 the back's own arrival count (its last CTA zeroes all 66 for the next launch).
+HAND_WORDS = 66
 
 
-def module(heads: int, fold: bool, mx: bool, dual: bool) -> Any:
+def module(heads: int, fold: bool, mx: bool, dual: bool, flag: bool = False) -> Any:
     from sglang.kernels.jit.utils import is_arch_support_pdl, make_cpp_args
 
     from sgl_nvidia_mega.glm5_3.ll import jit
 
     pdl = bool(is_arch_support_pdl())
-    key = (heads, pdl, fold, mx, dual)
+    key = (heads, pdl, fold, mx, dual, flag)
     if key not in _modules:
-        args = make_cpp_args(heads, pdl, fold, mx, dual)
+        args = make_cpp_args(heads, pdl, fold, mx, dual, flag)
         cls = f"Glm54BackAttn<{args}>"
         _modules[key] = jit.load(
             "glm54_back_attn",
@@ -73,10 +76,15 @@ def decode(
     bf16_out: bool = True,
     q_rope: Optional[torch.Tensor] = None,
     cluster_heads: int = 8,
+    hand: Optional[Tuple[torch.Tensor, int, int]] = None,
+    dbg: Optional[torch.Tensor] = None,
 ):
     """q [rows, H, 576] bf16 (or the absorbed nope [rows, H, >=512] with ``q_rope`` [rows, H, 64]); kv [slots, 576] e4m3; indices [rows, >=2048] int32; seq_lens [>=rows]
     int32; kv_b/idx_b: the window bank (dual); vb_proj [8, 256, 512] bf16 (fold); mx_out
     (q_out [rows, 2048] e4m3, sf_out zeroed swizzled scales) for the MXFP8 epilogue.
+    ``hand`` = (int32 counters [>= 66], head_target, kv_target): instead of the PDL dependency wait, every CTA
+    acquire-spins until counters[h] >= head_target for its heads and counters[64] >= kv_target (the producer counts
+    each finished piece with a release add), then waits on the producer grid only at its end.
     Returns ``out`` ([rows, H, 512] bf16, or the fold's [rows, 2048] bf16; None when
     ``mx_out`` is given and ``bf16_out`` is False)."""
     import math
@@ -89,7 +97,9 @@ def decode(
         raise ValueError(f"glm54 back attention: heads {heads} not a multiple of 8")
     # Clusters hold 8 heads (the measured best at R <= 7 for 16 heads too); the 16-head cluster
     # instance stays available through ``cluster_heads=16`` for the plain (non-fold) path.
-    mod = module(cluster_heads, fold, mx, dual)
+    if hand is not None and (hand[0].dtype != torch.int32 or hand[0].numel() < HAND_WORDS):
+        raise ValueError(f"hand counters: int32 [>= {HAND_WORDS}]")
+    mod = module(cluster_heads, fold, mx, dual, hand is not None)
     if out is None:
         if fold and mx and not bf16_out:
             out = q.new_empty((0, 0), dtype=torch.bfloat16)
@@ -111,6 +121,10 @@ def decode(
         vb_proj if fold else q,
         q_out,
         sf_out,
+        hand[0] if hand is not None else indices,
+        hand[1] if hand is not None else 0,
+        hand[2] if hand is not None else 0,
+        dbg if dbg is not None else (hand[0] if hand is not None else indices),
         sm_scale * math.log2(math.e),
         1.0,
         _smem(mod, rows * (heads // cluster_heads)),
