@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Speculative routed-expert L2 prefetch (stage 2a of the GLM-5.4 plan) and a bandwidth-bound expert reader.
 
-``ExpertL2Prefetch``: one CTA per entry of an expert-id list (any order, duplicates and ids outside this rank's
-experts allowed). A CTA whose id is valid, local (``lo <= id < lo + n_local``), first in the list (no equal id at a
+``ExpertL2Prefetch``: ``slices`` CTAs per entry of an expert-id list (any order, duplicates and ids outside this
+rank's experts allowed; CTA ``(i, s)`` takes chunks ``s, s + slices, ...``, so the issue spreads over many SMs' TMA
+units: one SM issues bulk prefetches at only ~0.1 TB/s, measured). A CTA whose id is valid, local (``lo <= id < lo + n_local``), first in the list (no equal id at a
 lower position) and placed before ``max_pos`` issues ``cp.async.bulk.prefetch.L2`` for that expert's slice of up to
 four weight regions (per-rank W13, its scales, W2, its scales), ``CHUNK`` bytes per instruction, with an L2
 ``evict_last`` policy so the lines outlive the attention chain's own weight streams until the MoE reads them. The
@@ -27,6 +28,7 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
 from ..primitives import ptx_core as core
+from ..primitives import ptx_sys as sys_ops
 
 CHUNK = 32768  # bytes per bulk prefetch instruction (GLM-5.3's shared-expert L2 staging uses the same)
 MAX_REGIONS = 4
@@ -66,6 +68,7 @@ class ExpertL2Prefetch:
         self,
         ids: Int64,  # int32 [n_ids] global expert ids
         n_ids: Int32,
+        slices: Int32,  # CTAs per expert
         max_pos: Int32,  # only positions < max_pos are prefetched (L2 budget)
         lo: Int32,  # first local expert id
         n_local: Int32,
@@ -80,24 +83,25 @@ class ExpertL2Prefetch:
         stream: cuda.CUstream,
     ):
         self.kernel(
-            ids, max_pos, lo, n_local, base0, stride0, base1, stride1, base2, stride2, base3, stride3
-        ).launch(grid=[n_ids, 1, 1], block=[self.threads, 1, 1], stream=stream, use_pdl=self.use_pdl)
+            ids, slices, max_pos, lo, n_local, base0, stride0, base1, stride1, base2, stride2, base3, stride3
+        ).launch(grid=[n_ids, slices, 1], block=[self.threads, 1, 1], stream=stream, use_pdl=self.use_pdl)
 
     @cute.jit
-    def issue(self, base: Int64, stride: Int64, local: Int32, tid: Int32, nbytes: cutlass.Constexpr[int]):
-        """This thread's share of one region's chunks."""
+    def issue(self, base: Int64, stride: Int64, local: Int32, tid: Int32, s: Int32, slices: Int32,
+              nbytes: cutlass.Constexpr[int]):
+        """This thread's share of this CTA's chunks of one region (chunks s, s + slices, ...)."""
         n_chunks = (nbytes + CHUNK - 1) // CHUNK
         src = base + Int64(local) * stride
         if cutlass.const_expr(self.evict_last):
             policy = core.l2_policy("evict_last")
-            for c in cutlass.range(tid, n_chunks, self.threads, unroll=1):
+            for c in cutlass.range(s + tid * slices, n_chunks, self.threads * slices, unroll=1):
                 off = c * CHUNK
                 size = Int32(CHUNK)
                 if off + CHUNK > nbytes:
                     size = Int32(nbytes) - off
                 core.bulk_prefetch_l2(src + Int64(off), size, policy)
         else:
-            for c in cutlass.range(tid, n_chunks, self.threads, unroll=1):
+            for c in cutlass.range(s + tid * slices, n_chunks, self.threads * slices, unroll=1):
                 off = c * CHUNK
                 size = Int32(CHUNK)
                 if off + CHUNK > nbytes:
@@ -108,6 +112,7 @@ class ExpertL2Prefetch:
     def kernel(
         self,
         ids: Int64,
+        slices: Int32,
         max_pos: Int32,
         lo: Int32,
         n_local: Int32,
@@ -121,9 +126,10 @@ class ExpertL2Prefetch:
         stride3: Int64,
     ):
         t, _, _ = cute.arch.thread_idx()
-        b, _, _ = cute.arch.block_idx()
+        b, bs, _ = cute.arch.block_idx()
         tid = Int32(t)
         pos = Int32(b)
+        s = Int32(bs)
         flag = _static_smem_i32(4)
 
         if cutlass.const_expr(self.use_pdl):
@@ -144,13 +150,13 @@ class ExpertL2Prefetch:
         take = (flag[0] == Int32(0)) & (local >= Int32(0)) & (local < n_local) & (pos < max_pos)
         if take:
             if cutlass.const_expr(self.region_bytes[0] > 0):
-                self.issue(base0, stride0, local, tid, self.region_bytes[0])
+                self.issue(base0, stride0, local, tid, s, slices, self.region_bytes[0])
             if cutlass.const_expr(self.region_bytes[1] > 0):
-                self.issue(base1, stride1, local, tid, self.region_bytes[1])
+                self.issue(base1, stride1, local, tid, s, slices, self.region_bytes[1])
             if cutlass.const_expr(self.region_bytes[2] > 0):
-                self.issue(base2, stride2, local, tid, self.region_bytes[2])
+                self.issue(base2, stride2, local, tid, s, slices, self.region_bytes[2])
             if cutlass.const_expr(self.region_bytes[3] > 0):
-                self.issue(base3, stride3, local, tid, self.region_bytes[3])
+                self.issue(base3, stride3, local, tid, s, slices, self.region_bytes[3])
         if cutlass.const_expr(self.use_pdl):
             core.pdl_launch_dependents()
 
@@ -163,8 +169,9 @@ class StreamReadExperts:
     (``out`` holds ``n_experts * slices * threads / 32`` words). ``ids`` must hold distinct local ids (the bench
     dedups on the host)."""
 
-    def __init__(self, region_bytes, *, threads: int = 256, unroll: int = 8):
+    def __init__(self, region_bytes, *, threads: int = 256, unroll: int = 8, evict_last: bool = False):
         self.region_bytes = _regions(region_bytes)
+        self.evict_last = evict_last  # loads carry an L2 evict_last policy: a load-based L2 prefetch
         self.threads = threads
         self.unroll = unroll
         self.tile = threads * 16 * unroll  # bytes one CTA reads per iteration
@@ -197,12 +204,16 @@ class StreamReadExperts:
                     tid: Int32, nbytes: cutlass.Constexpr[int]):
         n_chunks = (nbytes + CHUNK - 1) // CHUNK
         src = base + Int64(local) * stride
+        policy = core.l2_policy("evict_last")
         for c in cutlass.range(s, n_chunks, slices, unroll=1):
             for it in cutlass.range_constexpr(CHUNK // self.tile):
                 for u in cutlass.range_constexpr(self.unroll):
                     off = Int64(c) * CHUNK + Int64(it * self.tile + u * self.threads * 16) + Int64(tid) * 16
                     if off < Int64(nbytes):
-                        w0, w1, w2, w3 = core.ld_global_nc_v4(src + off)
+                        if cutlass.const_expr(self.evict_last):
+                            w0, w1, w2, w3 = sys_ops.ld_nc_hint_v4_u32(src + off, policy)
+                        else:
+                            w0, w1, w2, w3 = core.ld_global_nc_v4(src + off)
                         acc = acc ^ w0 ^ w1 ^ w2 ^ w3
         return acc
 

@@ -4,26 +4,32 @@
 "attention chain" runs, make the MoE that follows faster?
 
 Per-rank MXFP8 expert tensors at TP-MoE slice shapes (256 experts, inter 2048 / tp, hidden 6144; random e4m3 bytes,
-unit ue8m0 scales). A step = [filler: a reader of ``--filler-mb`` of other weights on ``--filler-ctas`` CTAs, the
-stand-in for the attention chain's own weight streams] then [consumer: the MoE of ``--rows`` rows]. Every arm starts
-from a cold L2 (persisting lines reset, then a 2x-L2 write):
+unit ue8m0 scales). A step = [window: a filler reading ``--filler-mb`` of other weights on ``--filler-ctas`` CTAs,
+the stand-in for the attention chain's own weight streams, with or without a prefetch beside it] then [consumer: the
+MoE of ``--rows`` rows]. Timing hygiene (v2): every arm starts from a clean cold L2 (persisting lines reset, then a
+read-only sweep of 2x L2, so no dirty lines are written back during the arm), and a GPU sleep gives the host a head
+start so no host launch time is inside the timed spans.
 
+Arms (``window`` = e0..e1, ``consumer`` = e1..e2):
 * ``cold``: filler -> consumer;
-* ``pf``: the prefetch of the predicted experts on a side stream, concurrent with the filler -> consumer;
-* ``pf_idle``: prefetch -> ~60 us idle -> consumer (upper bound: the whole set had time to land);
-* ``pred_pf`` (``--predict``): RouterPredict on random rows + the prefetch of its output on the side stream,
-  concurrent with the filler (prices the predictor; its hit rate on random inputs means nothing, so the consumer
-  of this arm reads the predicted set itself).
+* ``bulk``: ExpertL2Prefetch (cp.async.bulk.prefetch.L2, evict_last, ``--pf-slices`` CTAs per expert) on a side
+  stream beside the filler -> consumer;
+* ``load``: StreamReadExperts with evict_last loads (a load-based prefetch) on a side stream beside the filler ->
+  consumer;
+* ``bulk_alone`` / ``load_alone``: the prefetch alone on the main stream (its own duration) -> consumer;
+* ``bulk_sleepX``: prefetch -> X us GPU sleep -> consumer, X in ``--land-us`` (when the prefetched lines land);
+* ``pred_bulk`` (``--predict``): RouterPredict + bulk prefetch of its output beside the filler (predictor cost).
 
 Consumers: ``stream`` (StreamReadExperts: reads exactly the routed experts' bytes: the bandwidth bound) and
-``sglang`` (the image's ``fp8_block_decode_moe(..., mx=True)``, the persistent FC1+FC2 decode MoE). ``--hit`` sets
-the fraction of the true expert set the prediction holds (the rest of the predicted list is other experts).
+``sglang`` (the image's ``fp8_block_decode_moe(..., mx=True)``, the stock decode MoE at TP). ``--hit``: fraction of
+the true expert set in the predicted list (the rest are other experts). The prefetch covers the first
+``budget / bytes_per_expert`` predicted experts.
 
-Kill rule (DESIGN.md stage 2a (i)): with ``pf`` at hit 1.0 and a 40 MB filler, the consumer is not >= 15% faster
-than ``cold``. ``--check-predict`` also compares RouterPredict's scores and top-8 with a torch reference.
+Kill rule (DESIGN.md stage 2a (i)): with the best prefetch at hit 1.0 and a 40 MB filler, the consumer is not >= 15%
+faster than ``cold``. ``--check-predict`` compares RouterPredict's scores and top-8 with a torch reference.
 
 Run inside the SGLang image with this checkout first on PYTHONPATH, e.g.:
-  PYTHONPATH=$MEGA python3 benchmark/bench_glm5_4_expert_prefetch.py --tp 8 4 --rows 4 8 16 --check-predict --predict
+  PYTHONPATH=$MEGA python3 benchmark/bench_glm5_4_expert_prefetch.py --tp 8 4 --rows 4 16 --check-predict --predict
 """
 
 from __future__ import annotations
@@ -39,7 +45,8 @@ import torch
 H = 6144
 E = 256
 TOPK = 8
-SLEEP_CYCLES = 120_000  # ~60 us at ~2 GHz
+CYCLES_PER_US = 2070  # GB300 max SM clock (nvidia-smi), MHz
+HEAD_START_US = 600
 
 
 def cu_stream(s=None):
@@ -57,6 +64,11 @@ def reset_persisting_l2():
     from cuda.bindings import runtime as rt
 
     rt.cudaCtxResetPersistingL2Cache()
+
+
+def gpu_sleep_us(us: float):
+    if us > 0:
+        torch.cuda._sleep(int(us * CYCLES_PER_US))
 
 
 class Experts:
@@ -92,9 +104,10 @@ def compile_kernels(ex: Experts, filler_region: int, max_rows: int, evict_last: 
     z, one, s0 = Int64(0), Int32(1), cuda.CUstream(0)
     t0 = time.time()
     k = {
-        "pf": cute.compile(ExpertL2Prefetch(ex.region_bytes, evict_last=evict_last), z, one, one, Int32(0), one,
-                           *([z] * 8), s0),
+        "pf": cute.compile(ExpertL2Prefetch(ex.region_bytes, evict_last=evict_last), z, one, one, one, Int32(0),
+                           one, *([z] * 8), s0),
         "rd": cute.compile(StreamReadExperts(ex.region_bytes), z, one, one, z, *([z] * 8), s0),
+        "ld": cute.compile(StreamReadExperts(ex.region_bytes, evict_last=True), z, one, one, z, *([z] * 8), s0),
         "fl": cute.compile(StreamReadExperts((filler_region,)), z, one, one, z, *([z] * 8), s0),
         "pr": cute.compile(RouterPredict(max_rows=max_rows), z, z, z, z, z, z, z, z, one, s0),
     }
@@ -140,7 +153,6 @@ def check_predict(pred: Predictor, dev, rows_list):
             s_ref, ids_ref = pred.reference(h)
             err = (pred.scores[:rows] - s_ref).abs().max().item()
             agree = sum(len(set(a.tolist()) & set(b.tolist())) for a, b in zip(ids, ids_ref)) / (rows * TOPK)
-            # the k-th pick must not beat the (k-1)-th by the kernel's own scores
             sk = pred.scores[:rows].gather(1, ids.long())
             ordered = bool((sk[:, :-1] >= sk[:, 1:]).all().item())
             counter_reset = int(pred.counter[0].item()) == 0
@@ -167,17 +179,19 @@ def predicted_list(union: list, hit: float, gen: torch.Generator) -> list:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tp", type=int, nargs="+", default=[8, 4])
-    ap.add_argument("--rows", type=int, nargs="+", default=[4, 8, 16])
-    ap.add_argument("--filler-mb", type=float, nargs="+", default=[0, 20, 40, 80])
-    ap.add_argument("--filler-ctas", type=int, default=64, help="CTAs of the filler (0: 4 per SM, full bandwidth)")
-    ap.add_argument("--hit", type=float, nargs="+", default=[1.0, 0.8, 0.5])
-    ap.add_argument("--budget-mb", type=float, default=0, help="L2 prefetch budget (0: 0.6 x L2)")
+    ap.add_argument("--rows", type=int, nargs="+", default=[4, 16])
+    ap.add_argument("--filler-mb", type=float, nargs="+", default=[0, 40])
+    ap.add_argument("--filler-ctas", type=int, default=152, help="CTAs of the filler (0: 4 per SM)")
+    ap.add_argument("--hit", type=float, nargs="+", default=[1.0, 0.5])
+    ap.add_argument("--budget-frac", type=float, nargs="+", default=[0.6], help="prefetch budget as a fraction of L2")
+    ap.add_argument("--pf-slices", type=int, nargs="+", default=[8], help="CTAs per expert of the bulk prefetch")
+    ap.add_argument("--land-us", type=float, nargs="+", default=[0, 10, 20, 40, 80])
     ap.add_argument("--persist-mb", type=float, default=-1, help="cudaLimitPersistingL2CacheSize (-1: leave)")
-    ap.add_argument("--no-evict-last", action="store_true", help="prefetch with the default L2 policy")
+    ap.add_argument("--no-evict-last", action="store_true", help="bulk prefetch with the default L2 policy")
     ap.add_argument("--consumer", nargs="+", default=["stream", "sglang"])
-    ap.add_argument("--predict", action="store_true", help="add the pred_pf arm")
+    ap.add_argument("--predict", action="store_true", help="add the pred_bulk arm")
     ap.add_argument("--check-predict", action="store_true")
-    ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--iters", type=int, default=12)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -192,15 +206,23 @@ def main():
     if args.persist_mb >= 0:
         ok = set_persisting_l2(int(args.persist_mb * 2**20))
         print(f"persisting L2 limit {args.persist_mb} MiB: {'ok' if ok else 'FAILED'}", flush=True)
-    flush = torch.empty(2 * l2, dtype=torch.uint8, device=dev)
+    flush = torch.ones(2 * l2 // 8, dtype=torch.int64, device=dev)  # written once; swept read-only per arm
+    torch.cuda.synchronize()
+
+    def clean_cold():
+        reset_persisting_l2()
+        flush.sum()
+        gpu_sleep_us(HEAD_START_US)
+
     gen = torch.Generator().manual_seed(7)
     side = torch.cuda.Stream(dev)
     max_rows = max(args.rows)
     results = []
     filler_region = 4 * 2**20  # bytes per filler "expert"
     filler = torch.randint(0, 255, (64, filler_region), dtype=torch.uint8, device=dev)
-    fl_out = torch.empty(64 * 4 * sms * 8, dtype=torch.int32, device=dev)
-    rd_out = torch.empty(E * 4 * sms * 8, dtype=torch.int32, device=dev)
+    fl_out = torch.empty(64 * 8 * sms * 8, dtype=torch.int32, device=dev)
+    rd_out = torch.empty(E * 8 * sms * 8, dtype=torch.int32, device=dev)
+    ld_out = torch.empty(E * 8 * sms * 8, dtype=torch.int32, device=dev)
 
     moe = None
     if "sglang" in args.consumer:
@@ -215,32 +237,15 @@ def main():
         pred = Predictor(k["pr"], max_rows, dev)
         if args.check_predict and tp == args.tp[0]:
             check_predict(pred, dev, args.rows)
-        budget = args.budget_mb * 2**20 if args.budget_mb > 0 else 0.6 * l2
-        max_pos = max(1, int(budget // ex.bytes_per_expert))
-        print(f"TP{tp}: {ex.bytes_per_expert / 2**20:.2f} MiB per expert per rank; prefetch budget "
-              f"{budget / 2**20:.0f} MiB = {max_pos} experts", flush=True)
 
-        def read_experts(ids_d, n, stream=None):
+        def read_experts(kern, out, ids_d, n, stream=None):
             slices = max(1, (4 * sms) // n)
-            k["rd"](Int64(ids_d.data_ptr()), Int32(n), Int32(slices), Int64(rd_out.data_ptr()), *ex.args(),
-                    cu_stream(stream))
+            kern(Int64(ids_d.data_ptr()), Int32(n), Int32(slices), Int64(out.data_ptr()), *ex.args(),
+                 cu_stream(stream))
 
-        def prefetch(ids_d, n, stream):
-            k["pf"](Int64(ids_d.data_ptr()), Int32(n), Int32(max_pos), Int32(0), Int32(E), *ex.args(),
-                    cu_stream(stream))
-
-        # HBM bandwidth of the reader over all 256 experts, cold
-        all_ids = torch.arange(E, dtype=torch.int32, device=dev)
-        bw = []
-        for _ in range(5):
-            flush.zero_()
-            a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            a.record()
-            read_experts(all_ids, E)
-            b.record()
-            torch.cuda.synchronize()
-            bw.append(E * ex.bytes_per_expert / (a.elapsed_time(b) * 1e-3) / 1e12)
-        print(json.dumps({"tp": tp, "hbm_read_all_experts_tbps": round(statistics.median(bw), 3)}), flush=True)
+        def bulk(ids_d, n, max_pos, slices, stream=None):
+            k["pf"](Int64(ids_d.data_ptr()), Int32(n), Int32(slices), Int32(max_pos), Int32(0), Int32(E),
+                    *ex.args(), cu_stream(stream))
 
         def run_filler(mb):
             n = min(filler.shape[0], int(mb * 2**20 // filler_region))
@@ -251,75 +256,94 @@ def main():
             k["fl"](Int64(ids.data_ptr()), Int32(n), Int32(max(1, ctas // n)), Int64(fl_out.data_ptr()),
                     Int64(filler.data_ptr()), Int64(filler_region), *([Int64(0)] * 6), cu_stream())
 
+        # HBM read bandwidth of the reader over all 256 experts, clean cold
+        all_ids = torch.arange(E, dtype=torch.int32, device=dev)
+        bw = []
+        for _ in range(5):
+            clean_cold()
+            a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            a.record()
+            read_experts(k["rd"], rd_out, all_ids, E)
+            b.record()
+            torch.cuda.synchronize()
+            bw.append(E * ex.bytes_per_expert / (a.elapsed_time(b) * 1e-3) / 1e12)
+        print(json.dumps({"tp": tp, "bw": "reader_all_experts", "tbps": round(statistics.median(bw), 3)}), flush=True)
+
         for rows in args.rows:
             for consumer in args.consumer:
                 if consumer == "sglang" and moe is None:
                     continue
-                for mb in args.filler_mb:
-                    for hit in args.hit:
-                        arms = ["filler_only", "cold", "pf", "pf_idle"] + (["pred_pf"] if args.predict else [])
-                        times = {a: [] for a in arms}
-                        for it in range(args.iters + 2):
-                            topk = routing(rows, gen)
-                            union = sorted(set(topk.flatten().tolist()))
-                            pred_ids = torch.tensor(predicted_list(union, hit, gen), dtype=torch.int32, device=dev)
-                            topk_d = topk.to(dev)
-                            union_d = torch.tensor(union, dtype=torch.int32, device=dev)
-                            x = torch.randn(rows, H, device=dev).to(torch.bfloat16)
-                            for arm in arms:
-                                predicted = None
-                                uniq = None
-                                if arm == "pred_pf" and consumer == "stream":
-                                    # the set the prefetch will cover, computed before the timed window
-                                    uniq = torch.unique(pred(x)).to(torch.int32)
-                                    torch.cuda.synchronize()
-                                reset_persisting_l2()
-                                flush.zero_()
-                                e0, e1, e2 = (torch.cuda.Event(enable_timing=True) for _ in range(3))
-                                main_s = torch.cuda.current_stream()
-                                e0.record()
-                                if arm in ("pf", "pred_pf"):
-                                    side.wait_stream(main_s)
-                                    if arm == "pf":
-                                        prefetch(pred_ids, pred_ids.numel(), side)
-                                    else:
-                                        predicted = pred(x, side)
-                                        prefetch(predicted, predicted.numel(), side)
-                                if arm == "pf_idle":
-                                    prefetch(pred_ids, pred_ids.numel(), main_s)
-                                    torch.cuda._sleep(SLEEP_CYCLES)
-                                else:
-                                    run_filler(mb)
-                                if arm in ("pf", "pred_pf"):
-                                    main_s.wait_stream(side)
-                                e1.record()
-                                if arm == "pred_pf" and consumer == "stream":
-                                    read_experts(uniq, uniq.numel())
-                                elif arm != "filler_only":
-                                    if consumer == "stream":
-                                        read_experts(union_d, len(union))
-                                    else:
-                                        moe(x, topk_d, ex.w13.view(torch.float8_e4m3fn), ex.w13_s,
-                                            ex.w2.view(torch.float8_e4m3fn), ex.w2_s, mx=True)
-                                e2.record()
-                                torch.cuda.synchronize()
-                                if it >= 2:
-                                    times[arm].append((e0.elapsed_time(e1), e1.elapsed_time(e2)))
-                        bytes_u = len(union) * ex.bytes_per_expert
-                        row = {"tp": tp, "rows": rows, "consumer": consumer, "filler_mb": mb, "hit": hit,
-                               "evict_last": not args.no_evict_last, "union": len(union), "bytes_mb": bytes_u / 2**20}
-                        for arm, v in times.items():
-                            if v:
-                                row[f"{arm}_window_us"] = statistics.median(a for a, _ in v) * 1e3
-                                row[f"{arm}_consumer_us"] = statistics.median(b for _, b in v) * 1e3
-                        c, p = row.get("cold_consumer_us"), row.get("pf_consumer_us")
-                        if c and p:
-                            row["pf_consumer_gain"] = 1 - p / c
-                            row["pf_step_gain"] = 1 - (row["pf_window_us"] + p) / (row["cold_window_us"] + c)
-                            row["cold_tbps"] = bytes_u / (c * 1e-6) / 1e12
-                        results.append(row)
-                        print(json.dumps({k_: (round(v, 3) if isinstance(v, float) else v) for k_, v in row.items()}),
-                              flush=True)
+                for frac in args.budget_frac:
+                    max_pos = max(1, int(frac * l2 // ex.bytes_per_expert))
+                    for slices in args.pf_slices:
+                        for mb in args.filler_mb:
+                            for hit in args.hit:
+                                arms = ["filler_only", "cold", "bulk", "load", "bulk_alone", "load_alone"]
+                                arms += [f"bulk_sleep{int(x)}" for x in args.land_us]
+                                arms += ["pred_bulk"] if args.predict else []
+                                times = {a: [] for a in arms}
+                                for it in range(args.iters + 2):
+                                    topk = routing(rows, gen)
+                                    union = sorted(set(topk.flatten().tolist()))
+                                    plist = predicted_list(union, hit, gen)
+                                    pred_ids = torch.tensor(plist, dtype=torch.int32, device=dev)
+                                    load_ids = torch.tensor(plist[:max_pos], dtype=torch.int32, device=dev)
+                                    topk_d = topk.to(dev)
+                                    union_d = torch.tensor(union, dtype=torch.int32, device=dev)
+                                    x = torch.randn(rows, H, device=dev).to(torch.bfloat16)
+                                    for arm in arms:
+                                        clean_cold()
+                                        e0, e1, e2 = (torch.cuda.Event(enable_timing=True) for _ in range(3))
+                                        main_s = torch.cuda.current_stream()
+                                        e0.record()
+                                        if arm in ("bulk", "load", "pred_bulk"):
+                                            side.wait_stream(main_s)
+                                            if arm == "bulk":
+                                                bulk(pred_ids, pred_ids.numel(), max_pos, slices, side)
+                                            elif arm == "load":
+                                                read_experts(k["ld"], ld_out, load_ids, load_ids.numel(), side)
+                                            else:
+                                                p = pred(x, side)
+                                                bulk(p, p.numel(), max_pos, slices, side)
+                                            run_filler(mb)
+                                            main_s.wait_stream(side)
+                                        elif arm == "bulk_alone" or arm.startswith("bulk_sleep"):
+                                            bulk(pred_ids, pred_ids.numel(), max_pos, slices)
+                                            if arm.startswith("bulk_sleep"):
+                                                gpu_sleep_us(float(arm[len("bulk_sleep"):]))
+                                        elif arm == "load_alone":
+                                            read_experts(k["ld"], ld_out, load_ids, load_ids.numel())
+                                        else:  # cold, filler_only
+                                            run_filler(mb)
+                                        e1.record()
+                                        if arm != "filler_only":
+                                            if consumer == "stream":
+                                                read_experts(k["rd"], rd_out, union_d, len(union))
+                                            else:
+                                                moe(x, topk_d, ex.w13.view(torch.float8_e4m3fn), ex.w13_s,
+                                                    ex.w2.view(torch.float8_e4m3fn), ex.w2_s, mx=True)
+                                        e2.record()
+                                        torch.cuda.synchronize()
+                                        if it >= 2:
+                                            times[arm].append((e0.elapsed_time(e1), e1.elapsed_time(e2)))
+                                bytes_u = len(union) * ex.bytes_per_expert
+                                row = {"tp": tp, "rows": rows, "consumer": consumer, "budget_frac": frac,
+                                       "max_pos": max_pos, "pf_slices": slices, "filler_mb": mb, "hit": hit,
+                                       "evict_last": not args.no_evict_last, "union": len(union),
+                                       "bytes_mb": bytes_u / 2**20}
+                                for arm, v in times.items():
+                                    if v:
+                                        row[f"{arm}_win"] = statistics.median(a for a, _ in v) * 1e3
+                                        row[f"{arm}_cons"] = statistics.median(b for _, b in v) * 1e3
+                                c = row["cold_cons"]
+                                row["cold_tbps"] = bytes_u / (c * 1e-6) / 1e12
+                                for arm in ("bulk", "load"):
+                                    row[f"{arm}_gain"] = 1 - row[f"{arm}_cons"] / c
+                                    row[f"{arm}_step_gain"] = 1 - (row[f"{arm}_win"] + row[f"{arm}_cons"]) / (
+                                        row["cold_win"] + c)
+                                results.append(row)
+                                print(json.dumps({k_: (round(v, 3) if isinstance(v, float) else v)
+                                                  for k_, v in row.items()}), flush=True)
         del ex, pred
         torch.cuda.empty_cache()
 
